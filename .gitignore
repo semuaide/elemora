@@ -1,0 +1,12 @@
+node_modules/
+dist/
+previews/
+tools/
+*.log
+*backup*
+.DS_Store
+.env
+.env.*
+tmp/
+gallery*.html
+verify*.mjs
