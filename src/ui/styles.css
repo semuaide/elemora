@@ -650,12 +650,12 @@ html, body {
 
 /* Side-view formation: player on the LEFT facing right, enemy on the RIGHT facing left.
    Back row at top, front row lower and closer to the centre line. */
-.side-player .slot-2 { left: -4px; top: 26px; z-index: 2; }
-.side-player .slot-1 { left: -4px; bottom: 4px; z-index: 3; }
+.side-player .slot-2 { left: 8px; top: 26px; z-index: 2; }
+.side-player .slot-1 { left: 8px; bottom: 4px; z-index: 3; }
 .side-player .slot-0 { left: 58px; top: 164px; z-index: 4; }
 
-.side-enemy .slot-2 { right: 2px; top: 26px; z-index: 2; }
-.side-enemy .slot-1 { right: 2px; bottom: 4px; z-index: 3; }
+.side-enemy .slot-2 { right: 8px; top: 26px; z-index: 2; }
+.side-enemy .slot-1 { right: 8px; bottom: 4px; z-index: 3; }
 .side-enemy .slot-0 { right: 58px; top: 164px; z-index: 4; }
 
 .battle-unit.dead {
