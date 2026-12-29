@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:battle": "npm run build && node tests/battle-regression.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.0",

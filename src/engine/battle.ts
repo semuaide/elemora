@@ -30,6 +30,7 @@ export interface BattleActionEvent {
   label?: string;
   logText: string;
   tone: BattleLogEntry["tone"];
+  snapshot?: Record<string, Pick<BattleUnit, "hp" | "alive" | "shield" | "statuses" | "spd">>;
 }
 
 export interface BattleConfig {
@@ -262,11 +263,11 @@ export class BattleEngine {
   }
 
   public queuePlayerCard(instanceId: string): { ok: boolean; reason?: string } {
-    if (this.status !== "planning") return { ok: false };
+    if (this.checkOutcome() || this.status !== "planning") return { ok: false };
     const idx = this.playerHand.findIndex((c) => c.instanceId === instanceId);
     if (idx < 0) return { ok: false };
     const card = this.playerHand[idx];
-    const owner = this.playerUnits.find((u) => u.uid === card.ownerUid && u.alive);
+    const owner = this.playerUnits.find((u) => u.uid === card.ownerUid && this.isActive(u));
     if (!owner) return { ok: false, reason: "Makhluk sudah tumbang." };
     if (this.playerEnergy < card.cardDef.cost) return { ok: false, reason: "Energi tidak cukup!" };
     const q = this.playerQueue[owner.uid] ?? [];
@@ -292,7 +293,7 @@ export class BattleEngine {
   }
 
   public autoQueuePlayerCards() {
-    if (this.status !== "planning") return;
+    if (this.checkOutcome() || this.status !== "planning") return;
     // Play smartly with remaining energy for player when Auto-Battle is ON
     const sorted = [...this.playerHand].sort((a, b) => {
       // Prefer 0-cost and combo-able cards
@@ -378,11 +379,28 @@ export class BattleEngine {
   }
 
   public resolveRound(): BattleActionEvent[] {
+    if (this.checkOutcome()) return [];
     if (this.status !== "planning") return [];
     this.status = "resolving";
     this.planEnemyTurn();
 
     const events: BattleActionEvent[] = [];
+    events.push = (...items: BattleActionEvent[]) => {
+      for (const item of items) {
+        const snapshot: NonNullable<BattleActionEvent["snapshot"]> = {};
+        for (const u of [...this.playerUnits, ...this.enemyUnits]) {
+          snapshot[u.uid] = {
+            hp: u.hp,
+            alive: this.isActive(u),
+            shield: u.shield,
+            statuses: u.statuses.map((st) => ({ ...st })),
+            spd: this.getEffectiveSpeed(u),
+          };
+        }
+        item.snapshot = snapshot;
+      }
+      return Array.prototype.push.apply(events, items);
+    };
 
     // 1. Apply shields from all queued cards first (classic Axie mechanic!)
     const applyQueueShields = (units: BattleUnit[], queue: Record<string, BattleCardInstance[]>) => {
@@ -418,7 +436,7 @@ export class BattleEngine {
 
     // 2. Sort all active units with queued cards by effective Speed
     const actors = [...this.playerUnits, ...this.enemyUnits]
-      .filter((u) => u.alive && ((u.side === "player" ? this.playerQueue[u.uid] : this.enemyQueue[u.uid])?.length ?? 0) > 0)
+      .filter((u) => this.isActive(u) && ((u.side === "player" ? this.playerQueue[u.uid] : this.enemyQueue[u.uid])?.length ?? 0) > 0)
       .sort((a, b) => {
         const sd = this.getEffectiveSpeed(b) - this.getEffectiveSpeed(a);
         if (sd !== 0) return sd;
@@ -428,7 +446,8 @@ export class BattleEngine {
 
     // 3. Execute each actor's queued cards
     for (const actor of actors) {
-      if (!actor.alive) continue;
+      if (this.checkOutcome(events)) break;
+      if (!this.isActive(actor)) continue;
       const cards = (actor.side === "player" ? this.playerQueue[actor.uid] : this.enemyQueue[actor.uid]) ?? [];
       const isCombo = cards.length >= 2;
       if (isCombo && actor.side === "player") {
@@ -436,8 +455,9 @@ export class BattleEngine {
       }
 
       for (const card of cards) {
-        if (!actor.alive) break;
-        const enemies = (actor.side === "player" ? this.enemyUnits : this.playerUnits).filter((u) => u.alive);
+        if (this.checkOutcome(events)) break;
+        if (!this.isActive(actor)) break;
+        const enemies = (actor.side === "player" ? this.enemyUnits : this.playerUnits).filter((u) => this.isActive(u));
         if (enemies.length === 0) break;
 
         // Discard played card
@@ -473,8 +493,15 @@ export class BattleEngine {
         }
 
         // Execute attack on each target
-        for (const target of targets) {
-          if (!target.alive) continue;
+        for (let target of targets) {
+          if (this.checkOutcome(events) || !this.isActive(actor)) break;
+          if (!this.isActive(target)) {
+            // Area attacks hit each living enemy once; single-target attacks retarget.
+            if (card.cardDef.effect === "aoe") continue;
+            const living = (actor.side === "player" ? this.enemyUnits : this.playerUnits).filter((u) => this.isActive(u));
+            if (living.length === 0) break;
+            target = card.cardDef.effect === "backdoor" ? living[living.length - 1] : living[0];
+          }
           const lvMult = 1 + (card.partLevel - 1) * 0.12;
           const sameClass = card.cardDef.element === actor.element ? 1.1 : 1.0;
           const { mult: elemMult, relation } = getElementMultiplier(card.cardDef.element, target.element);
@@ -522,6 +549,14 @@ export class BattleEngine {
             hpDmg -= absorbed;
           }
           target.hp = Math.max(0, target.hp - hpDmg);
+          if (target.hp <= 0) {
+            target.hp = 0;
+            target.alive = false;
+            target.shield = 0;
+            target.statuses = [];
+          }
+
+          this.checkOutcome(events);
 
           const tagParts: string[] = [];
           if (isCombo) tagParts.push("KOMBO");
@@ -576,7 +611,7 @@ export class BattleEngine {
           }
 
           // KO Check
-          if (target.hp <= 0 && target.alive) {
+          if (target.hp <= 0) {
             target.alive = false;
             target.shield = 0;
             target.statuses = [];
@@ -584,7 +619,10 @@ export class BattleEngine {
             this.addLog(koMsg, "info");
             events.push({ type: "ko", targetUid: target.uid, label: "KO!", logText: koMsg, tone: "info" });
           }
+          if (this.checkOutcome(events)) break;
         }
+
+        if (this.checkOutcome(events)) break;
 
         // Self/Team non-target effects
         const eff = card.cardDef.effect;
@@ -596,7 +634,7 @@ export class BattleEngine {
           events.push({ type: "heal", targetUid: actor.uid, value: heal, label: `+${heal} HP`, logText: msg, tone: actor.side });
         } else if (eff === "heal_team") {
           const heal = card.cardDef.effectValue ?? 40;
-          const allies = (actor.side === "player" ? this.playerUnits : this.enemyUnits).filter((u) => u.alive);
+          const allies = (actor.side === "player" ? this.playerUnits : this.enemyUnits).filter((u) => this.isActive(u));
           for (const ally of allies) {
             ally.hp = Math.min(ally.maxHp, ally.hp + heal);
             events.push({ type: "heal", targetUid: ally.uid, value: heal, label: `+${heal} HP`, logText: `💚 ${ally.name} pulih +${heal} HP.`, tone: actor.side });
@@ -618,9 +656,9 @@ export class BattleEngine {
           this.drawCards(actor.side, 1);
         }
 
-        if (this.checkOutcome()) break;
+        if (this.checkOutcome(events)) break;
       }
-      if (this.checkOutcome()) break;
+      if (this.checkOutcome(events)) break;
     }
 
     // Clear queues
@@ -628,9 +666,10 @@ export class BattleEngine {
     this.enemyQueue = {};
 
     // 4. End of round status ticks & Alam passive
-    if (!this.checkOutcome()) {
+    if (!this.checkOutcome(events)) {
       for (const u of [...this.playerUnits, ...this.enemyUnits]) {
-        if (!u.alive) continue;
+        if (this.checkOutcome(events)) break;
+        if (!this.isActive(u)) continue;
         // Alam passive: heal 6% maxHp
         if (u.element === "alam" && u.hp < u.maxHp) {
           const heal = Math.max(12, Math.round(u.maxHp * 0.06));
@@ -638,7 +677,7 @@ export class BattleEngine {
           events.push({ type: "passive", targetUid: u.uid, value: heal, label: `+${heal} 🌿`, logText: `🌿 Pasif Regenerasi Akar: ${u.name} +${heal} HP.`, tone: "passive" });
         }
         // Status ticks
-        for (const st of u.statuses) {
+        for (const st of [...u.statuses]) {
           if (st.type === "poison") {
             const dmg = st.stacks * 12;
             u.hp = Math.max(0, u.hp - dmg);
@@ -653,6 +692,17 @@ export class BattleEngine {
             events.push({ type: "heal", targetUid: u.uid, value: heal, label: `+${heal} 💚`, logText: `💚 Regen memulihkan ${u.name} (+${heal}).`, tone: "status" });
           }
           st.duration -= 1;
+          if (u.hp <= 0) {
+            u.hp = 0;
+            u.alive = false;
+            u.shield = 0;
+            u.statuses = [];
+            const koMsg = "💀 " + u.name + " tumbang akibat efek status!";
+            this.addLog(koMsg, "info");
+            events.push({ type: "ko", targetUid: u.uid, label: "KO!", logText: koMsg, tone: "info" });
+          }
+          if (this.checkOutcome(events)) break;
+          if (!this.isActive(u)) break;
         }
         u.statuses = u.statuses.filter((s) => s.duration > 0);
         if (u.hp <= 0 && u.alive) {
@@ -664,13 +714,15 @@ export class BattleEngine {
       }
     }
 
+    this.checkOutcome(events);
+
     // Remove dead units' cards from hands
-    const aliveP = new Set(this.playerUnits.filter((u) => u.alive).map((u) => u.uid));
-    const aliveE = new Set(this.enemyUnits.filter((u) => u.alive).map((u) => u.uid));
+    const aliveP = new Set(this.playerUnits.filter((u) => this.isActive(u)).map((u) => u.uid));
+    const aliveE = new Set(this.enemyUnits.filter((u) => this.isActive(u)).map((u) => u.uid));
     this.playerHand = this.playerHand.filter((c) => aliveP.has(c.ownerUid));
     this.enemyHand = this.enemyHand.filter((c) => aliveE.has(c.ownerUid));
 
-    if (!this.checkOutcome()) {
+    if (!this.checkOutcome(events)) {
       this.round += 1;
       this.playerEnergy = Math.min(this.maxEnergy, this.playerEnergy + 2);
       this.enemyEnergy = Math.min(this.maxEnergy, this.enemyEnergy + 2);
@@ -684,23 +736,52 @@ export class BattleEngine {
     return events;
   }
 
-  public checkOutcome(): boolean {
-    const pAlive = this.playerUnits.some((u) => u.alive);
-    const eAlive = this.enemyUnits.some((u) => u.alive);
-    if (!eAlive) {
-      this.status = "won";
-      return true;
+  public isActive(u: BattleUnit | undefined): boolean {
+    return !!u && u.alive && u.hp > 0;
+  }
+
+  public getTurnOrder(): BattleUnit[] {
+    return [...this.playerUnits, ...this.enemyUnits]
+      .filter((u) => this.isActive(u))
+      .sort((a, b) => this.getEffectiveSpeed(b) - this.getEffectiveSpeed(a));
+  }
+
+  public checkOutcome(events?: BattleActionEvent[]): boolean {
+    for (const u of [...this.playerUnits, ...this.enemyUnits]) {
+      if (u.alive && !(u.hp > 0)) {
+        u.hp = 0;
+        u.alive = false;
+        u.shield = 0;
+        u.statuses = [];
+        const msg = "💀 " + u.name + " tumbang!";
+        this.addLog(msg, "info");
+        events?.push({ type: "ko", targetUid: u.uid, label: "KO!", logText: msg, tone: "info" });
+      }
     }
-    if (!pAlive) {
-      this.status = "lost";
+    if (this.status === "won" || this.status === "lost") return true;
+    const pAlive = this.playerUnits.some((u) => this.isActive(u));
+    const eAlive = this.enemyUnits.some((u) => this.isActive(u));
+    if (!eAlive || !pAlive) {
+      this.status = !eAlive ? "won" : "lost";
       return true;
     }
     return false;
   }
 
+  /** Restore a playable turn after a round was interrupted. */
+  public recoverPlanning(): void {
+    if (this.checkOutcome()) return;
+    if (this.status !== "resolving") return;
+    this.playerDiscard.push(...Object.values(this.playerQueue).flat());
+    this.enemyDiscard.push(...Object.values(this.enemyQueue).flat());
+    this.playerQueue = {};
+    this.enemyQueue = {};
+    this.status = "planning";
+  }
+
   public getStarsEarned(): number {
     if (this.status !== "won") return 0;
-    const aliveCount = this.playerUnits.filter((u) => u.alive).length;
+    const aliveCount = this.playerUnits.filter((u) => this.isActive(u)).length;
     if (aliveCount >= 3) return 3;
     if (aliveCount === 2) return 2;
     return 1;

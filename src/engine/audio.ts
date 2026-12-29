@@ -39,6 +39,14 @@ class SoundEngine {
   }
 
   private playTone(freq: number, dur: number, type: OscillatorType = "triangle", vol = 0.08, delay = 0, slideTo?: number) {
+    try {
+      this.playToneUnsafe(freq, dur, type, vol, delay, slideTo);
+    } catch {
+      // Audio is optional; an audio error must never interrupt the game.
+    }
+  }
+
+  private playToneUnsafe(freq: number, dur: number, type: OscillatorType = "triangle", vol = 0.08, delay = 0, slideTo?: number) {
     const ctx = this.ensureCtx();
     if (!ctx) return;
     const now = ctx.currentTime + delay;

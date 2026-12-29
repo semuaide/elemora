@@ -82,6 +82,14 @@ export class ElemoraApp {
   private battle: BattleEngine | null = null;
   private autoBattle = false;
   private isAnimating = false;
+  private battleToken = 0;
+  private roundStartedAt = 0;
+  private roundDeadline = 0;
+  private finalDeadline = 0;
+  private idleSince = 0;
+  private autoTimer: number | null = null;
+  private playbackEvent: BattleActionEvent | null = null;
+  private finishedBattles = new WeakSet<BattleEngine>();
   private result: ResultSummary | null = null;
   private toastMsg: string | null = null;
   private toastTimer: number | null = null;
@@ -96,6 +104,11 @@ export class ElemoraApp {
     }
     this.render();
     window.addEventListener("pointerdown", () => sound.unlock(), { once: true });
+    window.setInterval(() => this.watchBattle(), 250);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) this.watchBattle();
+    });
+    window.addEventListener("pageshow", () => this.watchBattle());
     // Expose debug hook for automated Playwright testing
     (window as unknown as Record<string, unknown>).__ELEMORA__ = this;
   }
@@ -122,6 +135,10 @@ export class ElemoraApp {
   }
 
   public navigate(screen: Screen) {
+    if (this.screen === "battle" && screen !== "battle") {
+      this.cancelBattleFlow();
+      this.autoBattle = false;
+    }
     sound.play("click");
     this.screen = screen;
     this.render();
@@ -141,7 +158,8 @@ export class ElemoraApp {
       regionBgTheme: region.bgTheme,
       title: `Stage ${stage.id}: ${stage.name}`,
     });
-    this.isAnimating = false;
+    this.cancelBattleFlow();
+    this.idleSince = Date.now();
     this.screen = "battle";
     sound.play("click");
     this.render();
@@ -161,47 +179,265 @@ export class ElemoraApp {
       regionBgTheme: theme,
       title: `Arena ${tier.icon} ${tier.name} (Rating ${this.save.arenaRating})`,
     });
-    this.isAnimating = false;
+    this.cancelBattleFlow();
+    this.idleSince = Date.now();
     this.screen = "battle";
     sound.play("click");
     this.render();
   }
 
-  private async runRound() {
-    if (!this.battle || this.isAnimating || this.battle.status !== "planning") return;
-    if (this.autoBattle) {
-      this.battle.autoQueuePlayerCards();
+  private cancelBattleFlow() {
+    this.battleToken++;
+    if (this.autoTimer !== null) {
+      window.clearTimeout(this.autoTimer);
+      this.autoTimer = null;
     }
-    this.isAnimating = true;
-    const prevCombos = this.battle.combosTriggered;
-    const events = this.battle.resolveRound();
-    const newCombos = this.battle.combosTriggered - prevCombos;
-    if (newCombos > 0) {
-      this.save.quests.combosTriggered += newCombos;
-      saveGame(this.save);
-    }
+    this.playbackEvent = null;
+    this.isAnimating = false;
+  }
 
-    const delayMs = this.save.battleSpeed === 2 ? 230 : 440;
-    for (const ev of events) {
+  private animationDelay(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      let timer = 0;
+      let safety = 0;
+      const finish = () => {
+        window.clearTimeout(timer);
+        window.clearTimeout(safety);
+        resolve();
+      };
+      timer = window.setTimeout(finish, ms);
+      safety = window.setTimeout(finish, ms + 750);
+    });
+  }
+
+  private scheduleAuto(b: BattleEngine) {
+    if (this.autoTimer !== null) {
+      window.clearTimeout(this.autoTimer);
+      this.autoTimer = null;
+    }
+    if (!this.autoBattle || this.screen !== "battle" || this.battle !== b) return;
+    const token = this.battleToken;
+    this.autoTimer = window.setTimeout(() => {
+      this.autoTimer = null;
+      if (token !== this.battleToken || this.battle !== b || this.screen !== "battle") return;
+      if (this.autoBattle) void this.runRound();
+    }, this.save.battleSpeed === 2 ? 280 : 520);
+  }
+
+  private playFxSafely(ev: BattleActionEvent) {
+    try {
       this.playEventFx(ev);
       this.renderBattleArenaUnitsOnly();
-      await new Promise((r) => setTimeout(r, delayMs));
+    } catch (err) {
+      console.warn("Animasi pertarungan dilewati.", err);
+    }
+  }
+
+  private syncSpeedStrip() {
+    const b = this.battle;
+    const strip = this.root.querySelector(".speed-strip");
+    if (!b || !strip) return;
+    const snap = this.playbackEvent?.snapshot;
+    const units = [...b.playerUnits, ...b.enemyUnits]
+      .map((u) => {
+        const v = snap?.[u.uid];
+        return {
+          u,
+          alive: v ? v.alive && v.hp > 0 : b.isActive(u),
+          spd: v ? v.spd : b.getEffectiveSpeed(u),
+        };
+      })
+      .filter((x) => x.alive)
+      .sort((a, c) => c.spd - a.spd);
+    const html = units
+      .map(({ u, spd }) => '<span class="spd-chip ' + u.side + '">' + ELEMENTS[u.element].icon + " " + u.name.split(" ")[0] + " " + spd + "</span>")
+      .join("");
+    const current = Array.from(strip.querySelectorAll(".spd-chip")).map((el) => el.outerHTML).join("");
+    if (current !== html) {
+      strip.querySelectorAll(".spd-chip").forEach((el) => el.remove());
+      strip.insertAdjacentHTML("beforeend", html);
+    }
+  }
+
+  private syncBattleControls() {
+    const b = this.battle;
+    if (!b || this.screen !== "battle") return;
+    const ended = b.status === "won" || b.status === "lost";
+    const ready = !this.isAnimating && b.status === "planning";
+    const btn = this.root.querySelector<HTMLButtonElement>("#btnEndTurn");
+    if (btn) btn.disabled = !(ready || ended);
+    this.root.querySelectorAll<HTMLElement>("[data-play-card]").forEach((el) => {
+      const card = b.playerHand.find((c) => c.instanceId === el.dataset.playCard);
+      const owner = card ? b.playerUnits.find((u) => u.uid === card.ownerUid) : undefined;
+      const usable = !!card && b.isActive(owner) && b.playerEnergy >= card.cardDef.cost && (ready || ended);
+      el.classList.toggle("cant-afford", !usable);
+    });
+  }
+
+  private unlockPlayerTurn() {
+    this.isAnimating = false;
+    this.playbackEvent = null;
+    this.idleSince = Date.now();
+    const b = this.battle;
+    if (!b) return;
+    if (b.status === "resolving") b.recoverPlanning();
+    if (this.screen !== "battle") return;
+    try {
+      this.render();
+    } catch (err) {
+      console.warn("Tampilan pertarungan akan dipulihkan.", err);
+      this.renderBattleArenaUnitsOnly();
+    }
+    this.syncBattleControls();
+  }
+
+  private recoverRound(b: BattleEngine) {
+    if (this.battle !== b || this.screen !== "battle") return;
+    this.cancelBattleFlow();
+    if (b.checkOutcome()) {
+      this.finishBattle(b.status === "won");
+      return;
+    }
+    this.unlockPlayerTurn();
+    this.scheduleAuto(b);
+  }
+
+  private watchBattle() {
+    const b = this.battle;
+    if (!b || this.screen !== "battle") return;
+    if (this.finishedBattles.has(b)) {
+      if (this.result) {
+        this.screen = "result";
+        this.render();
+      }
+      return;
+    }
+    try {
+      const now = Date.now();
+      if (b.checkOutcome()) {
+        // A decisive round gets only a brief final animation before rewards appear.
+        if (!this.isAnimating || now >= this.finalDeadline) {
+          this.finishBattle(b.status === "won");
+        }
+        return;
+      }
+      if (this.isAnimating && now >= this.roundDeadline) {
+        this.recoverRound(b);
+        return;
+      }
+      if (!this.isAnimating) {
+        if (b.status === "resolving") {
+          this.recoverRound(b);
+          return;
+        }
+        this.syncBattleControls();
+        this.syncSpeedStrip();
+        if (this.autoBattle && this.autoTimer === null && now - this.idleSince >= 1500) {
+          this.idleSince = now;
+          this.scheduleAuto(b);
+        }
+      }
+    } catch (err) {
+      console.warn("Pemulihan pertarungan dicoba kembali.", err);
+    }
+  }
+
+  private async runRound() {
+    const b = this.battle;
+    if (!b || this.screen !== "battle" || this.finishedBattles.has(b)) return;
+    if (b.checkOutcome()) {
+      this.finishBattle(b.status === "won");
+      return;
+    }
+    if (this.isAnimating) {
+      if (Date.now() >= this.roundDeadline) this.recoverRound(b);
+      return;
     }
 
-    this.isAnimating = false;
-    const endStatus: string = this.battle.status;
-    if (endStatus === "won" || endStatus === "lost") {
-      const winners = endStatus === "won" ? this.battle.playerUnits : this.battle.enemyUnits;
-      for (const w of winners) {
-        if (w.alive) this.root.querySelector(`[data-unit-uid="${w.uid}"]`)?.classList.add("winner");
+    this.cancelBattleFlow();
+    const token = this.battleToken;
+    const current = () => token === this.battleToken && this.battle === b && this.screen === "battle";
+    this.isAnimating = true;
+    this.roundStartedAt = Date.now();
+    this.roundDeadline = this.roundStartedAt + 3000;
+    this.finalDeadline = 0;
+
+    try {
+      if (this.autoBattle) b.autoQueuePlayerCards();
+      const prevCombos = b.combosTriggered;
+      let events: BattleActionEvent[] = [];
+      try {
+        events = b.resolveRound();
+      } catch (err) {
+        console.warn("Ronde pertarungan dipulihkan.", err);
+        b.recoverPlanning();
       }
-      const won = endStatus === "won";
-      await new Promise((r) => setTimeout(r, this.save.battleSpeed === 2 ? 600 : 1000));
-      if (this.battle) this.finishBattle(won);
-    } else {
-      this.render();
-      if (this.autoBattle && this.screen === "battle") {
-        setTimeout(() => this.runRound(), this.save.battleSpeed === 2 ? 280 : 520);
+      b.checkOutcome();
+      const newCombos = b.combosTriggered - prevCombos;
+      if (newCombos > 0) {
+        this.save.quests.combosTriggered += newCombos;
+        saveGame(this.save);
+      }
+
+      const ended = b.status === "won" || b.status === "lost";
+      if (ended) {
+        // Do not replay earlier actions over a battlefield whose final result is already known.
+        const fast = this.save.battleSpeed === 2;
+        this.finalDeadline = Date.now() + (fast ? 1000 : 1400);
+        this.roundDeadline = this.finalDeadline;
+        this.playbackEvent = null;
+        let decisive: BattleActionEvent | undefined;
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i];
+          if (ev.type === "attack" || (ev.type === "status" && ev.value !== undefined)) {
+            decisive = ev;
+            break;
+          }
+        }
+        const finalEvent = decisive ?? events[events.length - 1];
+        if (finalEvent) {
+          this.playFxSafely({ ...finalEvent, snapshot: undefined });
+        } else {
+          this.renderBattleArenaUnitsOnly();
+        }
+        const winners = b.status === "won" ? b.playerUnits : b.enemyUnits;
+        for (const w of winners) {
+          if (b.isActive(w)) this.root.querySelector('[data-unit-uid="' + w.uid + '"]')?.classList.add("winner");
+        }
+        this.syncBattleControls();
+        await this.animationDelay(fast ? 350 : 650);
+        if (!current()) return;
+        this.finishBattle(b.status === "won");
+        return;
+      }
+
+      this.syncBattleControls();
+      this.roundDeadline = Date.now() + events.length * 440 + 3000;
+      for (const ev of events) {
+        if (!current()) return;
+        if (b.checkOutcome()) {
+          this.finishBattle(b.status === "won");
+          return;
+        }
+        this.playbackEvent = ev;
+        this.playFxSafely(ev);
+        await this.animationDelay(this.save.battleSpeed === 2 ? 230 : 440);
+      }
+      if (!current()) return;
+      if (b.checkOutcome()) {
+        this.finishBattle(b.status === "won");
+        return;
+      }
+      this.unlockPlayerTurn();
+      this.scheduleAuto(b);
+    } catch (err) {
+      console.warn("Pertarungan dipulihkan setelah kesalahan.", err);
+      if (current()) this.recoverRound(b);
+    } finally {
+      if (current() && this.isAnimating) {
+        this.isAnimating = false;
+        this.playbackEvent = null;
+        this.idleSince = Date.now();
       }
     }
   }
@@ -327,12 +563,15 @@ export class ElemoraApp {
 
   private renderBattleArenaUnitsOnly() {
     if (!this.battle) return;
-    for (const u of [...this.battle.playerUnits, ...this.battle.enemyUnits]) {
+    const snap = this.playbackEvent?.snapshot;
+    for (const actual of [...this.battle.playerUnits, ...this.battle.enemyUnits]) {
+      const v = snap?.[actual.uid];
+      const u = v ? { ...actual, ...v } : actual;
       const el = this.root.querySelector(`[data-unit-uid="${u.uid}"]`);
       if (!el) continue;
-      el.classList.toggle("dead", !u.alive);
-      el.classList.toggle("fainted", !u.alive);
-      if (u.alive && !el.classList.contains("winner")) {
+      el.classList.toggle("dead", !(u.alive && u.hp > 0));
+      el.classList.toggle("fainted", !(u.alive && u.hp > 0));
+      if ((u.alive && u.hp > 0) && !el.classList.contains("winner")) {
         this.setExpr(el, u.hp < u.maxHp * 0.35 ? "low" : "idle");
       }
       const hpPct = Math.max(0, Math.round((u.hp / u.maxHp) * 100));
@@ -354,10 +593,16 @@ export class ElemoraApp {
           .join("");
       }
     }
+    this.syncSpeedStrip();
   }
 
   private finishBattle(won: boolean) {
-    if (!this.battle) return;
+    if (!this.battle || this.finishedBattles.has(this.battle)) return;
+    this.finishedBattles.add(this.battle);
+    this.cancelBattleFlow();
+    if (this.battle.status === "won" || this.battle.status === "lost") {
+      won = this.battle.status === "won";
+    }
     this.autoBattle = false;
     sound.play(won ? "win" : "lose");
 
@@ -491,6 +736,12 @@ export class ElemoraApp {
 
     this.root.innerHTML = html;
     this.bindEvents();
+    if (this.screen === "battle" && this.playbackEvent) {
+      const ev = this.playbackEvent;
+      this.renderBattleArenaUnitsOnly();
+      const ticker = this.root.querySelector(".log-ticker");
+      if (ticker) ticker.textContent = ev.logText;
+    }
   }
 
   private renderTopbar(title: string, backTo: Screen = "title"): string {
@@ -726,8 +977,8 @@ export class ElemoraApp {
       const hpPct = Math.max(0, Math.round((u.hp / u.maxHp) * 100));
       const queued = u.side === "player" ? b.playerQueue[u.uid] ?? [] : [];
       const elInfo = ELEMENTS[u.element];
-      const lowHp = u.alive && u.hp < u.maxHp * 0.35;
-      return `<div class="battle-unit slot-${u.slotIndex} ${!u.alive ? "dead fainted" : ""}" data-unit-uid="${u.uid}" data-side="${u.side}">
+      const lowHp = b.isActive(u) && u.hp < u.maxHp * 0.35;
+      return `<div class="battle-unit slot-${u.slotIndex} ${!b.isActive(u) ? "dead fainted" : ""}" data-unit-uid="${u.uid}" data-side="${u.side}">
         <div class="queued-pills">
           ${queued
             .map(
@@ -750,7 +1001,7 @@ export class ElemoraApp {
         </div>
         <div class="unit-art">
           <div class="unit-motion">
-            ${renderCreatureSVG(u, { flip: u.side === "enemy", size: 124, expr: !u.alive ? "faint" : lowHp ? "low" : "idle" })}
+            ${renderCreatureSVG(u, { flip: u.side === "enemy", size: 124, expr: !b.isActive(u) ? "faint" : lowHp ? "low" : "idle" })}
           </div>
         </div>
       </div>`;
@@ -785,9 +1036,7 @@ export class ElemoraApp {
 
       <div class="speed-strip">
         <span style="font-size:10px;font-weight:900;color:var(--gold);flex-shrink:0;">Urutan SPD:</span>
-        ${[...b.playerUnits, ...b.enemyUnits]
-          .filter((u) => u.alive)
-          .sort((a, x) => b.getEffectiveSpeed(x) - b.getEffectiveSpeed(a))
+        ${b.getTurnOrder()
           .map(
             (u) => `<span class="spd-chip ${u.side}">${ELEMENTS[u.element].icon} ${u.name.split(" ")[0]} ${b.getEffectiveSpeed(u)}</span>`
           )
@@ -797,7 +1046,7 @@ export class ElemoraApp {
       <div class="battle-midbar">
         <div class="energy-orb">⚡ ${b.playerEnergy}/${b.maxEnergy}</div>
         <div class="log-ticker" id="btnTickerLog">${latestLog}</div>
-        <button class="btn btn-green attack-btn" id="btnEndTurn" ${this.isAnimating ? "disabled" : ""}>
+        <button class="btn btn-green attack-btn" id="btnEndTurn" ${(this.isAnimating && b.status !== "won" && b.status !== "lost") ? "disabled" : ""}>
           ${queuedCount > 0 ? `SERANG (${queuedCount})!` : "LEWATI"}
         </button>
       </div>
@@ -810,7 +1059,7 @@ export class ElemoraApp {
                 .map((card) => {
                   const owner = b.playerUnits.find((u) => u.uid === card.ownerUid);
                   const el = ELEMENTS[card.cardDef.element];
-                  const canAfford = b.playerEnergy >= card.cardDef.cost && !this.isAnimating;
+                  const canAfford = b.playerEnergy >= card.cardDef.cost && b.isActive(owner) && !this.isAnimating && b.status === "planning";
                   const lvMult = 1 + (card.partLevel - 1) * 0.12;
                   const atkShow = Math.round(card.cardDef.attack * lvMult);
                   const shdShow = Math.round(card.cardDef.shield * lvMult);
@@ -1400,6 +1649,10 @@ export class ElemoraApp {
     });
     this.root.querySelector("#btnAuto")?.addEventListener("click", () => {
       this.autoBattle = !this.autoBattle;
+      if (!this.autoBattle && this.autoTimer !== null) {
+        window.clearTimeout(this.autoTimer);
+        this.autoTimer = null;
+      }
       this.render();
       if (this.autoBattle && !this.isAnimating) {
         this.runRound();
@@ -1421,7 +1674,12 @@ export class ElemoraApp {
 
     this.root.querySelectorAll<HTMLElement>("[data-play-card]").forEach((el) => {
       el.onclick = () => {
-        if (!this.battle || this.isAnimating) return;
+        if (!this.battle || this.screen !== "battle") return;
+        if (this.battle.checkOutcome()) {
+          this.finishBattle(this.battle.status === "won");
+          return;
+        }
+        if (this.isAnimating) return;
         const res = this.battle.queuePlayerCard(el.dataset.playCard!);
         if (res.ok) {
           sound.play("card");
